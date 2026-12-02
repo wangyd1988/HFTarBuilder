@@ -1,0 +1,194 @@
+name: HF Tar Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_id:
+        description: 'HuggingFace 仓库 ID 或链接（如 Qwen/Qwen2.5-72B-Instruct）'
+        required: true
+        default: 'Qwen/Qwen2.5-0.5B-Instruct'
+      repo_type:
+        description: '仓库类型（模型选 model，数据集选 dataset）'
+        required: true
+        type: choice
+        default: model
+        options:
+          - model
+          - dataset
+      revision:
+        description: '分支 / 标签 / Commit（默认 main）'
+        required: false
+        default: 'main'
+      include:
+        description: '仅下载匹配文件（可选，多个用逗号/空格分隔，如 *Q4_K_M*.gguf, *.json）'
+        required: false
+        default: ''
+      exclude:
+        description: '排除匹配文件（可选，多个用逗号/空格分隔，如 *.bin, *.pth, original/*）'
+        required: false
+        default: ''
+      workers:
+        description: '并发搬运节点数（推荐 2，兼顾高速与防限流；百G以上大模型可选 4）'
+        required: true
+        type: choice
+        default: '2'
+        options:
+          - '1'
+          - '2'
+          - '4'
+      release_tag:
+        description: '自定义 Release 标签（留空自动生成；填入未跑完的已有标签可断点续传）'
+        required: false
+        default: ''
+      clean_old_releases:
+        description: '构建前自动删除历史旧 Release（推荐中转完毕后勾选，避免长期囤积触发风控）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 1. 规划与分片 (Prepare)
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      has_work: ${{ steps.plan.outputs.has_work }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python3 -m pip install -q --upgrade "huggingface_hub>=0.24.0" requests
+
+      - name: Build transfer & slice plan
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          INPUT_REPO_ID: ${{ inputs.repo_id }}
+          INPUT_REPO_TYPE: ${{ inputs.repo_type }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_INCLUDE: ${{ inputs.include }}
+          INPUT_EXCLUDE: ${{ inputs.exclude }}
+          INPUT_WORKERS: ${{ inputs.workers }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_CLEAN_OLD: ${{ inputs.clean_old_releases }}
+          PLAN_PATH: ${{ runner.temp }}/plan/plan.json
+        run: |
+          python3 scripts/hf_builder.py plan \
+            --repo-id "$INPUT_REPO_ID" \
+            --repo-type "$INPUT_REPO_TYPE" \
+            --revision "$INPUT_REVISION" \
+            --include "$INPUT_INCLUDE" \
+            --exclude "$INPUT_EXCLUDE" \
+            --workers "$INPUT_WORKERS" \
+            --release-tag "$INPUT_RELEASE_TAG" \
+            --clean-old-releases "$INPUT_CLEAN_OLD" \
+            --github-repo "${{ github.repository }}" \
+            --out-plan "$PLAN_PATH" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Upload execution plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: hf-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/plan/plan.json
+          retention-days: 1
+
+  transfer:
+    name: 2. 搬运节点 #${{ matrix.worker }} (Transfer)
+    needs: prepare
+    if: needs.prepare.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python3 -m pip install -q --upgrade "huggingface_hub>=0.24.0" requests
+
+      - name: Download execution plan
+        uses: actions/download-artifact@v4
+        with:
+          name: hf-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/plan
+
+      - name: Stream, slice, verify & upload to Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 scripts/hf_builder.py transfer \
+            --plan "${{ runner.temp }}/plan/plan.json" \
+            --worker-id "${{ matrix.worker }}" \
+            --work-dir "${{ runner.temp }}/work" \
+            --out-result "${{ runner.temp }}/result/worker_result_${{ matrix.worker }}.json"
+
+      - name: Upload worker checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: hf-worker-result-${{ github.run_id }}-${{ matrix.worker }}
+          path: ${{ runner.temp }}/result/worker_result_${{ matrix.worker }}.json
+          retention-days: 1
+
+  finalize:
+    name: 3. 校验与生成还原脚本 (Finalize)
+    needs: [prepare, transfer]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      (needs.transfer.result == 'success' || needs.transfer.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python3 -m pip install -q --upgrade "huggingface_hub>=0.24.0" requests
+
+      - name: Download execution plan
+        uses: actions/download-artifact@v4
+        with:
+          name: hf-plan-${{ github.run_id }}
+          path: ${{ runner.temp }}/plan
+
+      - name: Download worker checksums
+        if: needs.prepare.outputs.has_work == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hf-worker-result-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/results
+          merge-multiple: true
+
+      - name: Verify Release & publish restore scripts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/hf_builder.py finalize \
+            --plan "${{ runner.temp }}/plan/plan.json" \
+            --results-dir "${{ runner.temp }}/results" \
+            --out-dir "${{ runner.temp }}/final"

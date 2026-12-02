@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+out/
+work/
+dist/
+*.part*
+*.assembling
+.DS_Store
