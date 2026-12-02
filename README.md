@@ -39,6 +39,7 @@
 | **`include`** | （可选）仅下载匹配通配符的文件，多个用逗号或空格分隔。<br>例：在 GGUF 仓库只下特定量化版填 `*Q4_K_M*.gguf, *.json` |
 | **`exclude`** | （可选）排除冗余文件，避免多下双份权重。<br>例：`*.bin, *.pth, original/*` |
 | **`workers`** | 并发搬运节点数，默认 `2`（兼顾极速与零风控，100GB+ 模型可选 `4`） |
+| **`retention_days`** | **Release 数据自动保留天数，默认 `4` 天**（到期由定时工作流自动连包带标签彻底销毁；填 `0` 则永久保留） |
 | **`release_tag`** | （可选）自定义 Release 标签；**填入未跑完的已有标签即可触发断点续传** |
 | **`clean_old_releases`** | 勾选后会在构建前自动清空历史旧 Release（**强烈建议把本仓库当作临时中转站，拉回本地后清理旧包**） |
 
@@ -75,7 +76,7 @@ bash restore.sh --download --proxy https://gh-proxy.com/
 
 ## 🛡️ 防限流与安全使用建议
 1. **务必配置 `HF_TOKEN`**：GitHub Actions 使用微软公共 IP 池，匿名裸拉容易撞上别人的请求频控（`429`），挂上自己的免费 `HF_TOKEN` 后配额独立，稳如泰山。
-2. **中转站原则（用完即清）**：请勿在单个 GitHub 仓库中长期囤积数十 TB 模型充当公共网盘分发，下载回本地后建议随手删除旧 Release（或下次运行时勾选 `clean_old_releases`）。
+2. **到期自动销毁（默认 4 天）**：仓库自带 `Cleanup Expired Releases` 定时巡检工作流（每 6 小时及每次新建任务时自动检查），超过 `retention_days` 的 Release 会连同 Git 标签自动清理，防止长期囤积触发 GitHub 风控；也可在 Actions 中手动运行该清理工作流一键清仓。
 
 ---
 

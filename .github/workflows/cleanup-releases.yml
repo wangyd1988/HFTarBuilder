@@ -1,0 +1,34 @@
+name: Cleanup Expired Releases
+
+on:
+  schedule:
+    # 每 6 小时自动巡检一次到期 Release 并连同 Git 标签彻底销毁
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      delete_all:
+        description: '强制清空所有现有 Release（不管是否到期，一键清仓）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    name: 清理到期 Release 数据
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sweep expired GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_DELETE_ALL: ${{ inputs.delete_all || 'false' }}
+        run: |
+          python3 scripts/cleanup_releases.py \
+            --github-repo "${{ github.repository }}" \
+            --delete-all "$INPUT_DELETE_ALL"

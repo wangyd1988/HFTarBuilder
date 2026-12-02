@@ -36,6 +36,10 @@ on:
           - '1'
           - '2'
           - '4'
+      retention_days:
+        description: 'Release 数据保留天数（默认 4 天到期自动销毁；填 0 表示永久保留）'
+        required: false
+        default: '4'
       release_tag:
         description: '自定义 Release 标签（留空自动生成；填入未跑完的已有标签可断点续传）'
         required: false
@@ -78,6 +82,7 @@ jobs:
           INPUT_INCLUDE: ${{ inputs.include }}
           INPUT_EXCLUDE: ${{ inputs.exclude }}
           INPUT_WORKERS: ${{ inputs.workers }}
+          INPUT_RETENTION_DAYS: ${{ inputs.retention_days }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           INPUT_CLEAN_OLD: ${{ inputs.clean_old_releases }}
           PLAN_PATH: ${{ runner.temp }}/plan/plan.json
@@ -89,6 +94,7 @@ jobs:
             --include "$INPUT_INCLUDE" \
             --exclude "$INPUT_EXCLUDE" \
             --workers "$INPUT_WORKERS" \
+            --retention-days "$INPUT_RETENTION_DAYS" \
             --release-tag "$INPUT_RELEASE_TAG" \
             --clean-old-releases "$INPUT_CLEAN_OLD" \
             --github-repo "${{ github.repository }}" \

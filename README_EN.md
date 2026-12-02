@@ -10,6 +10,7 @@ Package and mirror large **HuggingFace** models and datasets (**including 100GB 
 
 - **100GB+ Ready (< 2GB Peak Runner Disk)**: Streams weights in `1.90 GiB` slices via multi-connection HTTP `Range` requests, verifies official HuggingFace LFS SHA256 checksums, uploads straight to GitHub Releases, and deletes local slices immediately.
 - **Matrix Parallelism & Resume Support**: Distribute transfers across `1`, `2`, or `4` parallel GitHub runners using Longest-Processing-Time-First load balancing. Re-running with an existing `release_tag` automatically skips already-uploaded slices.
+- **Auto-Expiring Releases (Default 4 Days)**: Built-in `retention_days` marker + scheduled cleaner workflow automatically deletes expired Releases and tags so temporary transfers never pile up.
 - **Zero-Extra-Space Local Restore**: Auto-generates dependency-free `restore.sh` (Linux/macOS) and `restore.ps1` / `restore.bat` (Windows) that append slices in-place while deleting merged parts—restoring a 100GB model requires ~102GB local disk instead of 200GB.
 
 ---

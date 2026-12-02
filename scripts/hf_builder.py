@@ -37,6 +37,7 @@ import requests
 from huggingface_hub import HfApi, hf_hub_download, hf_hub_url
 from huggingface_hub.utils import GatedRepoError, HfHubHTTPError, RepositoryNotFoundError, RevisionNotFoundError
 
+from cleanup_releases import cleanup_releases
 from restore_templates import render_restore_bat, render_restore_ps1, render_restore_sh
 
 # 1900 MiB (~1.855 GiB), safely below GitHub Release's strict 2 GiB (2,147,483,648 bytes) limit
@@ -409,21 +410,27 @@ def cmd_plan(args: argparse.Namespace) -> None:
         ts = datetime.now(CST).strftime("%Y%m%d-%H%M")
         release_tag = sanitize_tag(f"hf-{safe_model_name}-{ts}")
 
-    # Optional: clean historical releases to keep repository safe as a pure relay station
-    if str(args.clean_old_releases).lower() == "true":
-        log("Cleaning up historical GitHub Releases (clean_old_releases=true)...")
-        rel_list = run_gh(
-            ["api", f"repos/{args.github_repo}/releases", "--paginate", "--jq", ".[].tag_name"],
-            check=False,
-        )
-        if rel_list.returncode == 0 and rel_list.stdout.strip():
-            for old_tag in [t.strip() for t in rel_list.stdout.splitlines() if t.strip()]:
-                if old_tag != release_tag:
-                    log(f"Deleting old release & tag: {old_tag}")
-                    run_gh(
-                        ["release", "delete", old_tag, "--repo", args.github_repo, "--cleanup-tag", "--yes"],
-                        check=False,
-                    )
+    raw_ret = (args.retention_days or "4").strip()
+    try:
+        retention_days = float(raw_ret) if raw_ret != "" else 4.0
+    except ValueError:
+        raise SystemExit(f"::error::retention_days 必须为数字（当前值: {raw_ret!r}），填 0 代表永久保留。")
+
+    # Sweep expired releases automatically (or delete all historical releases if clean_old_releases=true)
+    cleanup_releases(
+        github_repo=args.github_repo,
+        exclude_tag=release_tag,
+        delete_all=(str(args.clean_old_releases).lower() == "true"),
+    )
+
+    init_exp_marker = ""
+    if retention_days > 0:
+        init_exp_epoch = int(time.time() + retention_days * 86400)
+        init_exp_str = datetime.fromtimestamp(init_exp_epoch, tz=CST).strftime("%Y-%m-%d %H:%M")
+        init_exp_line = f"- **自动清理时间**: ⏰ `{init_exp_str} (北京时间)`（保留 `{retention_days:g}` 天）\n"
+        init_exp_marker = f"\n<!-- HFTAR_EXPIRES_AT_EPOCH: {init_exp_epoch} -->\n"
+    else:
+        init_exp_line = "- **自动清理时间**: ♾️ `永久保留`\n"
 
     # Check if target release already exists (for resume support!)
     existing_assets: Dict[str, int] = {}
@@ -472,6 +479,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
             f"- **仓库**: `{repo_id}` (`{repo_type}`)\n"
             f"- **Commit**: `{commit_sha}`\n"
             f"- **文件总数**: `{len(matched_files)}` 个文件（共 `{human_bytes(total_bytes)}`，切分为 `{total_assets}` 个数据包）\n"
+            f"{init_exp_line}"
+            f"{init_exp_marker}"
         )
         log(f"Creating Release {release_tag} on {args.github_repo}...")
         run_gh(
@@ -530,6 +539,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
         "default_out_dir": safe_model_name,
         "github_repo": args.github_repo,
         "release_tag": release_tag,
+        "retention_days": retention_days,
         "release_download_base_url": f"https://github.com/{args.github_repo}/releases/download/{release_tag}",
         "include": include_pats,
         "exclude": exclude_pats,
@@ -1059,9 +1069,23 @@ def cmd_finalize(args: argparse.Namespace) -> None:
     os.makedirs(out_dir, exist_ok=True)
 
     base_dl = plan["release_download_base_url"]
+    retention_days = float(plan.get("retention_days", 4.0))
+    if retention_days > 0:
+        expires_epoch = int(time.time() + retention_days * 86400)
+        expires_iso = datetime.fromtimestamp(expires_epoch, tz=CST).isoformat()
+        expires_human = datetime.fromtimestamp(expires_epoch, tz=CST).strftime("%Y-%m-%d %H:%M")
+        retention_badge = f"⏰ **{expires_human} (北京时间)**（保留 `{retention_days:g}` 天后自动销毁）"
+        expires_comment = f"\n<!-- HFTAR_EXPIRES_AT_EPOCH: {expires_epoch} -->\n"
+    else:
+        expires_iso = None
+        retention_badge = "♾️ **永久保留**（未开启自动销毁）"
+        expires_comment = ""
+
     manifest: Dict[str, Any] = {
         "generator": "HFTarBuilder",
         "generated_at": datetime.now(CST).isoformat(),
+        "retention_days": retention_days,
+        "expires_at": expires_iso,
         "repo_id": plan["repo_id"],
         "repo_type": plan["repo_type"],
         "revision": plan["revision"],
@@ -1158,6 +1182,7 @@ def cmd_finalize(args: argparse.Namespace) -> None:
 | **源仓库** | [{plan['repo_id']}]({hf_link}) (`{plan['repo_type']}`) |
 | **Commit 版本** | `{plan['commit_sha']}` |
 | **总大小 / 文件数** | **{human_bytes(plan['total_bytes'])}**（共 `{plan['total_files']}` 个原始文件，切分为 `{len(data_names)}` 个 `<1.9GB` 分片） |
+| **数据过期时间** | {retention_badge} |
 | **一键批量直链清单** | [📄 点击下载 `urls.txt`]({base_dl}/urls.txt) |
 
 ---
@@ -1198,7 +1223,7 @@ curl -fL -O https://gh-proxy.com/{base_dl}/restore.sh && bash restore.sh --downl
 Invoke-WebRequest -Uri "{base_dl}/restore.ps1" -OutFile restore.ps1
 powershell -ExecutionPolicy Bypass -File .\\restore.ps1 -Download -Proxy "https://gh-proxy.com/"
 ```
-"""
+{expires_comment}"""
     notes_path = os.path.join(out_dir, "RELEASE_NOTES.md")
     with open(notes_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(release_notes)
@@ -1253,6 +1278,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--exclude", default="")
     p_plan.add_argument("--workers", default="2")
     p_plan.add_argument("--release-tag", default="")
+    p_plan.add_argument("--retention-days", default="4")
     p_plan.add_argument("--clean-old-releases", default="false")
     p_plan.add_argument("--github-repo", required=True)
     p_plan.add_argument("--out-plan", required=True)
